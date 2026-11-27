@@ -135,6 +135,25 @@ def test_a_category_one_tech_bar_lacks():
         data.library_equipment("telescope", "west campus")
 
 
+def test_two_kinds_in_one_ask_lists_both():
+    found = data.library_equipment("laptop and calculator")
+    titles = [p["title"] for p in found]
+    # catalog order, Calculators before Chromebooks; WCL has no Chromebooks in the fixtures
+    assert titles == ["Calculators at the Tech Bar at Evans Library Annex",
+                      "Calculators at the Tech Bar at West Campus Library",
+                      "Chromebooks at the Tech Bar at Evans Library Annex"]
+
+
+def test_two_kinds_where_only_one_is_lent_still_answers():
+    found = data.library_equipment("telescope or calculator", "west campus")
+    assert [p["title"] for p in found] == ["Calculators at the Tech Bar at West Campus Library"]
+
+
+def test_two_kinds_neither_lent_names_both():
+    with pytest.raises(LookupError, match="doesn't lend astronomy or gadgets and tools"):
+        data.library_equipment("telescope and tools", "west campus")
+
+
 def test_nothing_matching_lists_the_categories():
     with pytest.raises(LookupError, match="Calculators, Chargers"):
         data.library_equipment("xbox")

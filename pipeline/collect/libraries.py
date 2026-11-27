@@ -1,6 +1,6 @@
 """Collect Texas A&M University Libraries pages (https://library.tamu.edu).
 
-The site's sitemap.xml lists every page (286 on Nov 11, 2026) and the page text
+The site's sitemap.xml lists every page (323 on Nov 23, 2026) and the page text
 is in the HTML, so this script reads the sitemap and fetches the student-facing
 sections one request per second: borrowing (loan periods, renewals, returns,
 fines, Get It For Me), services (the Tech Bar's rules, printing, AskUs), spaces
@@ -42,7 +42,7 @@ SITEMAP_URL = f"{BASE_URL}/sitemap.xml"
 USER_AGENT = "AggieFlowCollector/0.1 (TAMU Aggie Data Science Club student project)"
 REQUEST_DELAY_SECONDS = 1.0
 TIMEOUT_SECONDS = 30
-MAX_PAGES = 200  # safety limit; about 90 sitemap pages are kept
+MAX_PAGES = 200  # safety limit; 64 sitemap pages were kept on Nov 23, 2026
 
 # Sections students ask about, by path. Not kept: about/ (annual reports, policies),
 # cushing/ and university-archives/ (special collections), collections/,

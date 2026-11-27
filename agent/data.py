@@ -867,6 +867,30 @@ def _equipment_text(what: str, items: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _category_passages(kind: str, bars: list[int]) -> list[Passage]:
+    """One kind of device at each of these Tech Bars: one passage per Tech Bar that lends it."""
+    passages = []
+    for lid in bars:
+        gid = EQUIPMENT_CATEGORIES[kind].get(lid)
+        if gid is None:
+            continue
+        items, fetched_at = _equipment_items(lid, gid)
+        if not items:
+            continue
+        passages.append({
+            "id": f"libraries:equipment/{lid}-{gid}:1:live",
+            "source": "libraries",
+            "title": f"{kind} at the {TECH_BARS[lid]}",
+            "text": (f"{kind} you can borrow from the {TECH_BARS[lid]}, from its equipment catalog "
+                     f"({len(items)} listed; this list doesn't show which are checked out right now). "
+                     f"Reserving one needs a NetID login on the catalog page.\n"
+                     + _equipment_text(kind, items)),
+            "source_url": f"{LIBCAL}/equipment?lid={lid}&gid={gid}",
+            "fetched_at": fetched_at,
+        })
+    return passages
+
+
 def library_equipment(category: str, location: str | None = None) -> list[Passage]:
     """What the Tech Bars lend in one category, or items whose name matches (like 'TI-84'),
     live from LibCal. One passage per Tech Bar, linking the page where students reserve."""
@@ -885,29 +909,16 @@ def library_equipment(category: str, location: str | None = None) -> list[Passag
                      "Tech Bar", list(TECH_BARS.values()))
 
     passages = []
-    if len(kinds) == 1:  # a kind of device: list the whole category at each Tech Bar
-        kind = kinds.pop()
-        for lid in bars:
-            gid = EQUIPMENT_CATEGORIES[kind].get(lid)
-            if gid is None:
-                continue
-            items, fetched_at = _equipment_items(lid, gid)
-            if not items:
-                continue
-            passages.append({
-                "id": f"libraries:equipment/{lid}-{gid}:1:live",
-                "source": "libraries",
-                "title": f"{kind} at the {TECH_BARS[lid]}",
-                "text": (f"{kind} you can borrow from the {TECH_BARS[lid]}, from its equipment catalog "
-                         f"({len(items)} listed; this list doesn't show which are checked out right now). "
-                         f"Reserving one needs a NetID login on the catalog page.\n"
-                         + _equipment_text(kind, items)),
-                "source_url": f"{LIBCAL}/equipment?lid={lid}&gid={gid}",
-                "fetched_at": fetched_at,
-            })
+    if kinds:  # kinds of device ('laptop and calculator' is two): list each whole category at each Tech Bar
+        missing = []
+        for kind in [k for k in EQUIPMENT_CATEGORIES if k in kinds]:  # in the catalog's order
+            found = _category_passages(kind, bars)
+            passages += found
+            if not found:
+                missing.append(kind.lower())
         if not passages:
             where = " or ".join(TECH_BARS[lid] for lid in bars)
-            raise LookupError(f"the {where} doesn't lend {kind.lower()}.")
+            raise LookupError(f"the {where} doesn't lend {' or '.join(missing)}.")
         return passages
 
     query = " ".join(category.split())
