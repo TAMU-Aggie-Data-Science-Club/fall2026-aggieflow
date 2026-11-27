@@ -33,7 +33,7 @@ None of the profiles I opened lists office hours. Office hours are in course **s
 
 ## Size
 
-About 5,200 entries across the three colleges. Faculty roles alone: 1,163 in Engineering (counting affiliated and emeritus) and about 1,360 in Arts & Sciences, plus Mays's faculty among its 574 people. Other colleges (Agriculture, Architecture, Education, Medicine, Vet Med, Bush School, Law, Public Health, Nursing...) have their own sites and weren't mapped. The university-wide `directory.tamu.edu` people search wasn't mapped either: it includes students.
+About 5,200 entries across the three colleges. Faculty roles alone: 1,163 in Engineering (counting affiliated and emeritus) and 1,330 in Arts & Sciences (1,022 faculty, 193 emeritus, 115 research staff), plus Mays's faculty among its 574 people. Other colleges (Agriculture, Architecture, Education, Medicine, Vet Med, Bush School, Law, Public Health, Nursing...) have their own sites and weren't mapped. The university-wide `directory.tamu.edu` people search wasn't mapped either: it includes students.
 
 ## 10 questions this source answers
 
