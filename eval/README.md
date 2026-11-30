@@ -87,7 +87,7 @@ uv run python eval/run_eval.py --mode keyword --repetitions 3
 - **Code graders** (1 or 0):
   - `cited_page`
   - `tool_match`: the agent called only the task's expected tools. Recorded but never fails a task, since an extra tool call can still give a right answer.
-  - `not_sure_correct`: a `NOT_SURE` task's answer says "not sure". Linking related pages is fine.
+  - `not_sure_correct`: a `NOT_SURE` task's answer declines. Linking related pages is fine. It counts if it says "not sure", or, with judges on, if the `declines` judge says an answer citing nothing states no facts ("I can't write essays for you"). The agent words its own declines since #156. The `declines` judge always runs with the judges, even with `--judges correctness`.
   - `numbers_match`, on grade tasks (expected tools include `get_course_grades` or `get_professor_grades`). Every number the answer states must match the reference or the passages it retrieved: GPA to 2 decimals, % within 1 point, counts within 1%. It must also name the reference's first professor. A short answer passes; a wrong or made-up number fails.
 - **LLM judges:** the four above. `correctness` is skipped on grade tasks, where `numbers_match` grades the answer.
 - **Path metrics:** `rounds`, `tool_call_count`, `redundant_calls`, `tool_error_rate`, `hit_round_limit` and `recovered`. These are recorded but never fail a task.

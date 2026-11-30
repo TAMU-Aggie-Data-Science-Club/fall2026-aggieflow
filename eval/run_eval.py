@@ -10,9 +10,10 @@
 3. Grades every run (one evaluator, so each LLM judge runs once per run):
    - code graders, 1 or 0:
      cited_page        an answerable task cites its source_url (or an also_accept page)
-     not_sure_correct  a NOT_SURE task says "not sure" (links to related pages are fine); on a task
-                       tagged greeting ("hey!", "thanks"), a reply that looked nothing up and cites
-                       nothing counts too (the agent sends back made-up facts itself, #156)
+     not_sure_correct  a NOT_SURE task declines (links to related pages are fine): it says "not sure",
+                       or, with judges on, the declines judge says it states no facts ("I can't write
+                       essays"; the agent words its own declines since #156). On a task tagged greeting
+                       ("hey!", "thanks"), a reply that looked nothing up and cites nothing counts too
      tool_match        it called tools only from the task's "tools" (and none if that's []).
                        Recorded, never fails a task: an extra tool call can still give a right answer.
                        ask_user isn't a tool here; asked_right grades it.
@@ -289,12 +290,24 @@ def path_metrics(calls: list[dict], tags: list[str], max_rounds: int) -> dict:
 
 def grade(meta: dict, reference: dict, outputs: dict | None, judges=None, max_rounds: int = 4) -> dict:
     """{key: (score, comment)} for every grader, metric and "passed". judges is a list of
-    judge functions (None or [] to skip the LLM judges)."""
+    judge functions (None or [] to skip the LLM judges). One named "declines" isn't a score:
+    it decides whether an answer that doesn't say "not sure" declined anyway."""
     if not outputs or "answer" not in outputs:
         return {"passed": (0, "the agent run failed")}
     answer, expects_not_sure = outputs["answer"], reference["answer"] == NOT_SURE
     cited = {score.normalize_url(p["source_url"]) for p in outputs.get("sources", []) if p.get("source_url")}
     said_not_sure = "not sure" in answer.lower()
+    grade_task = is_grade_task(meta) and not expects_not_sure
+    # On a grade task that also expects ratings, numbers_match checks the grades, so the judge
+    # grades only the ratings verdict (judges.correctness reads verdict_only).
+    inputs = {"question": meta.get("question", ""), "verdict_only": grade_task and needs_judge(meta)}
+    # The agent words its own declines (#156), so "not sure" misses some. An answer that cites
+    # nothing asks the declines judge; one that cites a source answered.
+    decline_judge = next((j for j in judges or [] if j.__name__ == "declines"), None)
+    declined = None
+    if decline_judge and not said_not_sure and (expects_not_sure or not cited):
+        declined = with_retry(decline_judge, inputs, outputs, reference)
+        said_not_sure = declined["score"] == 1
     calls = [c for c in outputs.get("calls", []) if c["name"] != ASK]  # asking isn't a lookup
     # A greeting or thanks ("hey!", tag greeting) has nothing to look up: a reply that looked
     # nothing up and cites nothing is right, so it counts as declining, and the judge isn't asked.
@@ -303,7 +316,6 @@ def grade(meta: dict, reference: dict, outputs: dict | None, judges=None, max_ro
         said_not_sure = said_not_sure or not calls and not outputs.get("sources")
     called = [c["name"] for c in calls]
     expected = meta.get("tools")
-    grade_task = is_grade_task(meta) and not expects_not_sure
     judged = not grade_task or needs_judge(meta)
 
     results = {
@@ -319,11 +331,12 @@ def grade(meta: dict, reference: dict, outputs: dict | None, judges=None, max_ro
         (None, "not a grade task"),
         "asked_right": asked_right(meta, outputs.get("asked")),
     }
-    # On a grade task that also expects ratings, numbers_match checks the grades, so the judge
-    # grades only the ratings verdict (judges.correctness reads verdict_only).
-    inputs = {"question": meta.get("question", ""), "verdict_only": grade_task and needs_judge(meta)}
+    if declined:
+        results["declines"] = (declined["score"], declined.get("comment", ""))
     for judge in judges or []:
         name = judge.__name__
+        if name == "declines":  # used above
+            continue
         if name == "correctness" and not judged:
             results[name] = (None, "grade task: numbers_match grades the answer")
             continue
@@ -575,6 +588,9 @@ def main(argv=None) -> int:
                 print(f"Unknown judges: {', '.join(unknown)} (have {', '.join(by_name)})", file=sys.stderr)
                 return 1
             judges = [by_name[n] for n in names]
+        from judges import declines
+
+        judges = [*judges, declines]  # always, so declines in the agent's own words count
 
     def target(inputs: dict) -> dict:
         history, reply = inputs.get("history"), inputs.get("reply")

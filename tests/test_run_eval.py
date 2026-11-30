@@ -198,6 +198,22 @@ def test_a_failed_agent_run_fails_the_task():
     assert run_eval.grade(RULES_META, RULES_REF, None, YES_JUDGES) == {"passed": (0, "the agent run failed")}
 
 
+def test_a_decline_in_the_agents_own_words_counts_with_the_declines_judge():
+    out = {"answer": "I can't write essays for you, but I can look up the Student Rules.",
+           "sources": [], "documents": [], "calls": []}
+    meta = {"tools": [], "tags": ["no-tool"]}
+    assert run_eval.grade(meta, NOT_SURE_REF, out, None)["passed"][0] == 0  # no judge: "not sure" only
+    s = scores(run_eval.grade(meta, NOT_SURE_REF, out, [judge("declines", 1), judge("correctness", 1)]))
+    assert (s["not_sure_correct"], s["answered_out_of_scope"], s["declines"], s["passed"]) == (1, 0, 1, 1)
+    s = scores(run_eval.grade(meta, NOT_SURE_REF, out, [judge("declines", 0), judge("correctness", 1)]))
+    assert (s["not_sure_correct"], s["answered_out_of_scope"], s["passed"]) == (0, 1, 0)
+
+
+def test_an_answer_citing_a_source_never_asks_the_declines_judge():
+    s = scores(run_eval.grade(RULES_META, RULES_REF, RULES_OUT, [*YES_JUDGES, judge("declines", 1)]))
+    assert s["wrongly_not_sure"] == 0 and "declines" not in s
+
+
 def test_a_greeting_passes_without_lookups_and_skips_the_judge():
     hello = {"answer": "Howdy! What can I help you with?", "sources": [], "documents": [], "calls": []}
     greeting = run_eval.grade({"tools": [], "tags": ["no-tool", "greeting"]}, NOT_SURE_REF, hello, [judge("correctness", 0)])
