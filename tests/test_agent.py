@@ -9,7 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent import data, grades
-from agent.checks import INTRO, NOT_SURE, finalize
+from agent.checks import finalize, new_facts
 from agent.graph import build_graph
 from agent.run import answer, answer_stream
 
@@ -42,21 +42,23 @@ def call(name, args, id):
 
 # --- checks ---------------------------------------------------------------
 
-def test_no_tool_reply_becomes_the_intro():
-    # "hello" or "what can you do": the model's own words, facts or not, are replaced.
-    text, cited = finalize("You get four Q-drops.", [])
-    assert text == INTRO and cited == []
+def test_no_tool_reply_is_the_models_own_words():
+    # no fixed intro or "not sure" text (#156): the model writes every reply
+    text, cited = finalize("I'm not sure, I can't check the weather. Try a weather app!", [])
+    assert text == "I'm not sure, I can't check the weather. Try a weather app!" and cited == []
 
 
-def test_no_tool_not_sure_says_what_aggieflow_covers():
-    text, cited = finalize("I'm not sure, I can't check the weather.", [])
-    assert text.startswith(NOT_SURE) and "IT help" in text and cited == []
+def test_no_tool_reply_loses_links_no_tool_returned():
+    text, cited = finalize("Check https://made-up.example.com for that.", [])
+    assert "made-up.example.com" not in text and cited == []
 
 
-def test_empty_search_points_to_the_searched_site():
-    text, cited = finalize("Not sure.", [], ["search_tech_help", "search_tech_help"])
-    assert text == f"{NOT_SURE} Try Technology Services (https://it.tamu.edu)."
-    assert cited == []
+def test_new_facts_are_numbers_and_links_the_conversation_does_not_have():
+    earlier = "how hard is MATH 151\nMATH 151 averages a 2.81 GPA (https://anex.us/grades/?dept=MATH&number=151)."
+    assert new_facts("Yeah, a 2.81 for MATH 151 is about average.", earlier) == []
+    assert new_facts("He gives 40% A's (https://made-up.example.com).", earlier) == [
+        "https://made-up.example.com", "40"]
+    assert new_facts("Howdy! What can I help you with?", "") == []
 
 
 def test_link_not_from_a_source_is_removed():
@@ -99,9 +101,10 @@ def test_uncited_answer_still_lists_sources():
     assert cited == [RULE]
 
 
-def test_model_not_sure_lists_no_sources():
-    text, cited = finalize("I’m not sure. (No relevant information was found.)", [RULE], ["search_student_rules"])
-    assert text == f"{NOT_SURE} Try the Student Rules (https://student-rules.tamu.edu)." and cited == []
+def test_model_not_sure_keeps_its_words_and_lists_no_sources():
+    reply = "I’m not sure. I couldn't find that in the Student Rules (https://student-rules.tamu.edu)."
+    text, cited = finalize(reply, [RULE], ["search_student_rules"])
+    assert text == reply and cited == []
 
 
 def test_hedged_answer_that_cites_a_source_is_kept():
@@ -130,13 +133,16 @@ def test_groups_run_in_one_round_and_answer_cites_them():
     assert {p["source"] for p in result["documents"]} == {"anex", "student-rules"}
 
 
-def test_empty_search_gives_not_sure():
-    model = ScriptedModel([
+def test_a_lookup_that_finds_nothing_gets_the_models_own_reply_and_where_to_look():
+    reply = "I couldn't find that one. The Student Rules (https://student-rules.tamu.edu) might help."
+    model = RecordingModel([
         AIMessage("", tool_calls=[call("search_student_rules", {"query": "1998 football game"}, "1")]),
-        AIMessage("The Aggies won."),
+        AIMessage(reply),
     ])
     result = answer("who won the 1998 game", graph=build_graph(model))
-    assert result["answer"].startswith(NOT_SURE) and "student-rules.tamu.edu" in result["answer"]
+    assert result["answer"] == reply and result["sources"] == []
+    # the empty result told the model where to look
+    assert "https://student-rules.tamu.edu" in model.seen[1][-1].content
 
 
 def test_transportation_search_answers_and_cites():
@@ -170,7 +176,7 @@ def test_round_limit_falls_back_when_model_errors():
 
     result = answer("how many q drops", graph=build_graph(Stubborn()))
     assert len(result["trace"]) == 4  # stopped at MAX_ROUNDS
-    assert result["answer"].startswith(NOT_SURE)
+    assert "not sure" in result["answer"].lower()
     assert result["sources"] == []  # what it searched isn't cited when it gives up
 
 
@@ -180,7 +186,7 @@ def test_unknown_tool_is_reported_not_crashed():
         AIMessage("Not sure."),
     ])
     result = answer("weather?", graph=build_graph(model))
-    assert result["answer"].startswith(NOT_SURE)
+    assert result["answer"] == "Not sure."
     assert result["calls"] == [{"round": 1, "name": "get_weather", "args": {}, "error": True}]
 
 
@@ -319,8 +325,8 @@ def test_threads_are_separate_and_history_only_starts_one():
     answer("hello again", graph=graph, thread_id="a", history=seed)  # ignored: the thread has messages
     answer("hey", graph=graph, thread_id="b")
 
-    # the thread keeps the answer as shown: a no-tool reply became the intro
-    assert [m.text for m in model.seen[1][1:]] == ["earlier", "before", "hello", INTRO, "hello again"]
+    # the thread keeps the answer as shown: the model's own greeting
+    assert [m.text for m in model.seen[1][1:]] == ["earlier", "before", "hello", "Hi!", "hello again"]
     assert [m.text for m in model.seen[2][1:]] == ["hey"]
 
 
@@ -334,7 +340,7 @@ def test_a_turn_that_failed_partway_is_dropped_from_the_thread():
 
     model = FailsOnce([
         AIMessage("", tool_calls=[call("search_student_rules", {"query": "q drops"}, "c1")]),
-        AIMessage("Four (https://student-rules.tamu.edu/rule01/)."),
+        AIMessage("Four."),  # the retry answers without a lookup
     ])
     graph = thread_graph(model)
     with pytest.raises(RuntimeError):
@@ -343,6 +349,60 @@ def test_a_turn_that_failed_partway_is_dropped_from_the_thread():
 
     # the retry sees only its own question: no dangling tool call from the failed turn
     assert [m.text for m in model.seen[2][1:]] == ["how many q drops do i get"]
+
+
+# --- conversation (#156): the model writes every reply ----------------------------
+
+@pytest.mark.parametrize("question, reply", [
+    ("hey!", "Howdy! What can I help you with today?"),
+    ("what can you do", ("I can look up the Student Rules, registrar deadlines, degree plans, grades, "
+                         "professor ratings and more. What do you need?")),
+    ("but i took mahapatra and hes lowk the goat", ("Ha, sounds like he made a good impression! "
+                                                    "Anything else you want to know?")),
+    ("thanks", "Anytime! Good luck this semester."),
+])
+def test_chat_without_lookups_keeps_the_models_reply(question, reply):
+    result = answer(question, graph=build_graph(ScriptedModel([AIMessage(reply)])))
+    assert result["answer"] == reply and result["sources"] == [] and result["calls"] == []
+
+
+def test_a_follow_up_on_the_last_answer_needs_no_lookup():
+    said = "MATH 151 with Mahapatra averages a 2.81 GPA (https://anex.us/grades/?dept=MATH&number=151)."
+    model = RecordingModel([AIMessage("Right, a 2.81 is close to the course average, so he's not that bad.")])
+    history = [{"role": "user", "content": "how are mahapatra's tests"}, {"role": "assistant", "content": said}]
+    result = answer("so he doesnt seem to be that bad then", graph=build_graph(model), history=history)
+    assert result["answer"].startswith("Right, a 2.81") and len(model.seen) == 1  # not sent back
+
+
+def test_a_made_up_fact_is_sent_back_and_the_model_looks_it_up():
+    model = RecordingModel([
+        AIMessage("You get 6 Q-drops."),  # no lookup: a made-up number
+        AIMessage("", tool_calls=[call("search_student_rules", {"query": "q-drop limit"}, "1")]),
+        AIMessage("You get four Q-drops (https://student-rules.tamu.edu/rule01/)."),
+    ])
+    result = answer("how many q drops do i get", graph=build_graph(model))
+    assert result["answer"].startswith("You get four Q-drops")
+    assert [p["source_url"] for p in result["sources"]] == [RULE["source_url"]]
+    # the retry showed the model its draft and what it made up
+    assert model.seen[1][-2].text == "You get 6 Q-drops." and "6" in model.seen[1][-1].text
+    # the made-up draft isn't kept in the turn's messages
+    assert "You get 6 Q-drops." not in [m.text for m in model.seen[2]]
+
+
+def test_a_made_up_fact_can_turn_into_couldnt_find_it():
+    model = ScriptedModel([AIMessage("The dining hall opens at 7am."),
+                           AIMessage("I'm not sure; I couldn't look up dining hours. Dining services' site has them.")])
+    result = answer("when does sbisa open", graph=build_graph(model))
+    assert result["answer"].startswith("I'm not sure; I couldn't look up") and result["sources"] == []
+
+
+def test_a_reply_still_making_facts_up_goes_through_after_the_retries():
+    from agent.graph import MAX_RETRIES
+
+    model = RecordingModel([AIMessage(f"It opens at {7 + i}am.") for i in range(MAX_RETRIES + 1)])
+    result = answer("when does sbisa open", graph=build_graph(model))
+    assert len(model.seen) == MAX_RETRIES + 1
+    assert result["answer"] == f"It opens at {7 + MAX_RETRIES}am."
 
 
 # --- ask_user (the agent asks the student) --------------------------------------

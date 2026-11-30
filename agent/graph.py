@@ -3,12 +3,15 @@
     question (+ history) -> normalize -> agent <-> tools
                                          <-> ask    (ask_user: the student picks an option)
                                           \\-> check -> END
+                                                  \\-> agent (a reply with made-up facts: try again)
 
 Compiled with a checkpointer, a thread keeps its conversation between calls:
 normalize trims it to earlier questions and final answers before each turn, and
 ask pauses the turn (interrupt) until the student answers. Without one, ask ends
 the turn with the question as the answer.
 
+The model writes every reply; check only removes links no tool returned, and sends a
+reply that states new facts without any sources back to the model (MAX_RETRIES).
 The agent loops until it answers or hits MAX_ROUNDS. Every tool call the model
 makes in one turn runs at the same time, whatever group the tool belongs to.
 """
@@ -23,13 +26,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from agent.checks import finalize, tools_called
+from agent.checks import finalize, new_facts, tools_called, where_to_look
 from agent.state import State
 from agent.tools import ALL_TOOLS
 
 DEFAULT_MODEL = "google_genai:gemini-3.5-flash-lite"
 MAX_ROUNDS = 4
 MAX_HISTORY = 10  # earlier messages kept (5 turns); older ones are dropped
+MAX_RETRIES = 2  # times check sends back a reply with made-up facts before letting it through
 
 SYSTEM_PROMPT = """You are AggieFlow, an assistant for Texas A&M students.
 Answer only from what your tools return. Never use outside knowledge.
@@ -37,11 +41,19 @@ After each fact, put the full source_url it came from in parentheses,
 like (https://student-rules.tamu.edu/rule01/). Copy the source_url exactly;
 never cite a website name like (anex.us) or a passage id instead.
 Don't write a separate sources list; one is added for you.
-If the tools return nothing useful, say you're not sure.
-Greetings, thanks and "what can you do" need no tools. Anything else you can't
-look up, including requests to write or do something for the student, gets "not sure".
+Talk like a friendly, helpful person. Reply naturally to greetings, thanks, reactions
+("he's the goat") and comments on your last answer, without tools. For "what can you do",
+say you can look up the Student Rules, registrar dates and deadlines, degree plans, the
+course catalog, grade distributions, professor ratings, IT help, transportation and the
+libraries.
+Any new fact (a number, date, rule, name or link) must come from a tool this turn.
+Facts already in the conversation can be repeated without looking them up again.
+If a lookup fails or finds nothing useful, say in your own words that you're not sure
+and couldn't find it, and suggest where the student could look. Do the same for anything
+you can't look up, including requests to write or do something for the student.
 Earlier messages are the conversation so far. Use them to understand
-follow-ups like "what about summer?", but look facts up again with your tools.
+follow-ups like "what about summer?"; anything the conversation doesn't already
+answer, look up with your tools.
 When the answer depends on something the student didn't say and you can't
 briefly cover every case, call ask_user instead of guessing: two professors named
 Kim, "the minor" without saying which, a rule that differs for undergrad and grad
@@ -72,6 +84,10 @@ OUT_OF_ROUNDS = (
     "You can't call any more tools. Answer now using only the tool results above, "
     "or say you're not sure."
 )
+
+UNCHECKED = ("Your reply above states {facts}, which no tool returned this turn and the "
+             "conversation doesn't have. Look it up with your tools, or say you couldn't find it, "
+             "without those facts.")
 
 def history_messages(history: list[dict]) -> list:
     """Earlier turns as chat messages: only the question and answer text, without
@@ -113,7 +129,7 @@ def normalize(state: State) -> dict:
     if not old:
         earlier = history_messages(state.get("history") or [])
     return {"messages": [*earlier, HumanMessage(state["question"])], "rounds": 0, "sources": None,
-            "asked": None}
+            "asked": None, "retries": 0, "retry": None}
 
 
 class ask_user(BaseModel):
@@ -193,11 +209,14 @@ def make_agent_node(model):
 
     def agent(state: State) -> dict:
         messages = [SystemMessage(SYSTEM_PROMPT), *state["messages"]]
+        retry = state.get("retry")
+        if retry:  # check sent back the last reply: show it with the note, just for this call
+            messages += [AIMessage(retry["draft"]), HumanMessage(retry["note"])]
         rounds = state.get("rounds", 0)
         if rounds < MAX_ROUNDS:
             reply = with_tools.invoke(messages)
             tools_ran = any(c["name"] != ASK or not_asked(c, state["messages"]) for c in reply.tool_calls)
-            return {"messages": [reply], "rounds": rounds + tools_ran}  # asking isn't a round
+            return {"messages": [reply], "rounds": rounds + tools_ran, "retry": None}  # asking isn't a round
 
         # Out of rounds: answer with what we have. Some models still try to
         # call a tool here and the API rejects it, so fall back to "not sure".
@@ -208,7 +227,7 @@ def make_agent_node(model):
             reply = None
         if reply is None or reply.tool_calls or not reply.text.strip():
             reply = AIMessage("I'm not sure.")
-        return {"messages": [reply]}
+        return {"messages": [reply], "retry": None}
 
     return agent
 
@@ -237,9 +256,10 @@ def make_tools_node():
             if tool is None:
                 raise ValueError(f"unknown tool {call['name']!r}")
             passages = tool.invoke(call["args"])
-            content = json.dumps(passages, ensure_ascii=False) if passages else "No results."
+            content = (json.dumps(passages, ensure_ascii=False) if passages else
+                       f"No results. {where_to_look(call['name'])}".strip())
         except Exception as err:  # report errors to the model instead of crashing
-            passages, content = [], f"Error: {err}"
+            passages, content = [], f"Error: {err} {where_to_look(call['name'])}".strip()
         return ToolMessage(content, tool_call_id=call["id"], name=call["name"]), passages
 
     def run_tools(state: State, config: RunnableConfig) -> dict:
@@ -278,11 +298,29 @@ def make_ask_node(pause: bool):
 def check(state: State) -> dict:
     """The final answer and the passages it cites. The model's reply is replaced by the
     answer as the student sees it (without the Sources list), so a thread's later turns
-    read what was shown, not links that were removed."""
-    reply = state["messages"][-1]
-    text, cited = finalize(reply.text, state.get("sources", []), tools_called(state["messages"]))
+    read what was shown, not links that were removed.
+
+    A reply with no sources that states numbers or links the conversation doesn't have
+    (a made-up fact) goes back to the model instead, up to MAX_RETRIES times: it's
+    dropped from the thread and the model sees it once more with a note to look it up
+    or say it couldn't find it."""
+    messages = state["messages"]
+    reply, sources = messages[-1], state.get("sources") or []
+    retries = state.get("retries", 0)
+    if not sources and retries < MAX_RETRIES:
+        facts = new_facts(reply.text, "\n".join(m.text for m in messages[:-1]))
+        if facts:
+            note = UNCHECKED.format(facts=", ".join(facts))
+            return {"messages": [RemoveMessage(id=reply.id)], "retries": retries + 1,
+                    "retry": {"draft": reply.text, "note": note}}
+    text, cited = finalize(reply.text, sources, tools_called(messages))
     shown = AIMessage(text.split("\n\nSources:\n")[0], id=reply.id)
     return {"answer": text, "cited": cited, "messages": [shown]}
+
+
+def after_check(state: State) -> str:
+    """Back to the agent when check sent the reply back, otherwise done."""
+    return "agent" if state.get("retry") else END
 
 
 def build_graph(model=None, checkpointer=None):
@@ -299,5 +337,5 @@ def build_graph(model=None, checkpointer=None):
     graph.add_edge(START, "normalize")
     graph.add_edge("normalize", "agent")
     graph.add_conditional_edges("agent", route, ["tools", "ask", "check"])
-    graph.add_edge("check", END)
+    graph.add_conditional_edges("check", after_check, ["agent", END])
     return graph.compile(checkpointer=checkpointer)

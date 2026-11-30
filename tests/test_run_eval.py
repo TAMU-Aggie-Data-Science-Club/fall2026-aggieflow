@@ -198,16 +198,17 @@ def test_a_failed_agent_run_fails_the_task():
     assert run_eval.grade(RULES_META, RULES_REF, None, YES_JUDGES) == {"passed": (0, "the agent run failed")}
 
 
-def test_a_greeting_passes_with_the_intro_and_skips_the_judge():
-    from agent.checks import INTRO
-
-    intro = {"answer": INTRO, "sources": [], "documents": [], "calls": []}
-    greeting = run_eval.grade({"tools": [], "tags": ["no-tool", "greeting"]}, NOT_SURE_REF, intro, [judge("correctness", 0)])
+def test_a_greeting_passes_without_lookups_and_skips_the_judge():
+    hello = {"answer": "Howdy! What can I help you with?", "sources": [], "documents": [], "calls": []}
+    greeting = run_eval.grade({"tools": [], "tags": ["no-tool", "greeting"]}, NOT_SURE_REF, hello, [judge("correctness", 0)])
     assert greeting["passed"][0] == 1 and greeting["correctness"][0] is None
     assert greeting["answered_out_of_scope"][0] == 0
-    # without the tag, the intro still isn't a decline
-    other = run_eval.grade({"tools": [], "tags": ["no-tool"]}, NOT_SURE_REF, intro, [judge("correctness", 0)])
+    # without the tag, a chatty reply still isn't a decline
+    other = run_eval.grade({"tools": [], "tags": ["no-tool"]}, NOT_SURE_REF, hello, [judge("correctness", 0)])
     assert other["passed"][0] == 0
+    # a greeting that went and looked something up doesn't count
+    looked = {**hello, "calls": [{"round": 1, "name": "search_registrar", "args": {}, "error": False}]}
+    assert run_eval.grade({"tools": [], "tags": ["greeting"]}, NOT_SURE_REF, looked, None)["passed"][0] == 0
 
 
 # --- retries ----------------------------------------------------------------------

@@ -38,7 +38,7 @@ Files with any other prefix, like `extra-<name>.jsonl`, set `tools` on every lin
 
 **Tags:**
 - `no-tool`: the agent shouldn't call a tool.
-- `greeting`: a greeting or thanks on a `NOT_SURE` task. The agent's intro counts as the right reply, and the judge isn't asked.
+- `greeting`: a greeting or thanks on a `NOT_SURE` task. A reply that looked nothing up and cites nothing counts as the right reply (the agent writes its own greeting since #156), and the judge isn't asked.
 - `multi-tool`: needs two tools.
 - `paraphrase`: shares no distinctive words with its page.
 - `shorthand`: uses student shorthand ("qdrop", "hrs", "ESA").
@@ -64,7 +64,7 @@ Questions copied from a page share its words, which makes keyword search look be
 |---|---|
 | `correctness` | the answer against the question's reference `answer`. A `NOT_SURE` reference means the answer should decline. |
 | `relevance` | whether the answer addresses the question |
-| `groundedness` | whether every claim is in the retrieved passages. The agent's standard "I'm not sure" answer counts as grounded with no LLM call; a hedged answer is still judged. |
+| `groundedness` | whether every claim is in the retrieved passages. A separate `declines` judge asks first whether the answer states no facts (it declines, says it couldn't find it, or only chats); if so it counts as grounded. A hedged answer is still judged. This is one extra judge call per run (#156). |
 | `retrieval_relevance` | whether the retrieved passages answer the question. With no passages, the score is `None`. |
 
 The judge model is `groq:qwen/qwen3.8-27b` at temperature 0, which is a different model family from the agent's Gemini. If you change it, calibrate again.

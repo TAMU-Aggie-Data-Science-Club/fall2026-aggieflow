@@ -421,7 +421,9 @@ class RealAgentTest(unittest.TestCase):
 
         scripts = {
             "how many q drops do i get": [search("q-drop"), AIMessage(f"Four ({RULE01}).")],
-            "how much is a parking permit": [search("parking permit"), AIMessage("It is $100.")],
+            # $100 isn't in any passage: sent back once, then it says it couldn't find it
+            "how much is a parking permit": [search("parking permit"), AIMessage("It is $100."),
+                                             AIMessage("I'm not sure; I couldn't find the price.")],
         }
         fixtures = ROOT / "tests" / "fixtures" / "processed"
         with mock.patch.dict(os.environ, {"AGGIEFLOW_DATA_DIR": str(fixtures)}):

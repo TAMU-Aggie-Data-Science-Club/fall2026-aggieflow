@@ -1,15 +1,15 @@
-"""Checks that run in code after the model answers. No model calls here.
+"""Checks that run in code after the model answers. No model calls here, and no fixed
+replies: the model writes every answer, greetings and "couldn't find it" included (#156).
 
-1. No tool called and the model didn't say it's not sure (hi, thanks, "what
-   can you do") -> a fixed intro listing what AggieFlow covers. The model picks
-   the case; code writes the words, so nothing made up gets through.
-2. No sources gathered, or the model said it's not sure and cited nothing ->
-   "I'm not sure", pointing to the sites it searched (or, if it searched none,
-   to what AggieFlow covers), with no sources.
-3. A passage id, or a bare site name like (anex.us) when only one source is
+1. new_facts: a reply with no sources that states a number or link the conversation
+   doesn't already have. The graph sends it back to the model to look it up or say it
+   couldn't find it (agent/graph.py check).
+2. A passage id, or a bare site name like (anex.us) when only one source is
    from that site, cited in place of a link becomes that link.
-   Any link in the answer that no tool returned is removed.
-4. A "Sources:" list is added. Live data says when it was fetched.
+   Any link in the answer that no tool returned is removed. The site a called tool
+   searches (SITES, given to the model when a lookup finds nothing) is allowed too.
+3. A "Sources:" list is added, unless the answer cites nothing and declines or asks a
+   question. Live data says when it was fetched.
 """
 
 import re
@@ -17,14 +17,8 @@ from urllib.parse import urlsplit
 
 from agent.state import Passage
 
-NOT_SURE = "I'm not sure. I couldn't find this in AggieFlow's sources."
-
-COVERS = ("the Student Rules, registrar dates and deadlines, degree plans, the course catalog, "
-          "grade distributions, professor ratings, IT help, transportation and the libraries")
-
-INTRO = f"Howdy! I'm AggieFlow. I can answer questions about {COVERS}. What do you need?"
-
-# Where to look when a search found nothing: the site each tool searches.
+# Where to look when a lookup finds nothing: the site each tool searches. The tools node
+# tells the model, so it can point the student there in its own words.
 SITES = {
     "search_student_rules": ("the Student Rules", "https://student-rules.tamu.edu"),
     "search_registrar": ("the Registrar", "https://registrar.tamu.edu"),
@@ -46,17 +40,35 @@ def tools_called(messages: list) -> list[str]:
     return [c["name"] for m in messages for c in (getattr(m, "tool_calls", None) or [])]
 
 
-def not_sure(called: list[str]) -> str:
-    """'Not sure', pointing to the sites the agent searched, or to what AggieFlow covers."""
-    sites = list(dict.fromkeys(SITES[name] for name in called if name in SITES))[:2]
-    if not sites:
-        return f"{NOT_SURE} I can help with {COVERS}."
-    return f"{NOT_SURE} Try " + " or ".join(f"{label} ({url})" for label, url in sites) + "."
+def where_to_look(tool: str) -> str:
+    """The note added to a tool's empty or failed result: the site it searches."""
+    if tool not in SITES:
+        return ""
+    label, url = SITES[tool]
+    return f"If you can't answer, suggest the student look at {label} ({url})."
+
 
 # Stops at brackets, quotes and the full-width 【】 some models (gpt-oss) wrap citations in.
 URL = re.compile(r"https?://[^\s)\]>\"'【】]+")
 
 BARE_SITE = re.compile(r"\(((?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+)\)", re.IGNORECASE)
+
+NUMBER = re.compile(r"\d+(?:[.,:]\d+)*")
+
+# The model saying it found nothing ("I'm not sure", "I couldn't find..."): no Sources list then.
+DECLINED = re.compile(r"not sure|couldn[’']?t find|could not find|don[’']?t know|wasn[’']?t able to find",
+                      re.IGNORECASE)
+
+
+def new_facts(answer: str, earlier: str) -> list[str]:
+    """Numbers and links in answer that earlier (the conversation so far: questions,
+    answers, tool results) doesn't have. Used when no tool returned a passage: then every
+    new number or link is something the model made up, while repeating what was already
+    said, or the student's own course number, is fine."""
+    seen = set(NUMBER.findall(earlier)) | {_clean(u) for u in URL.findall(earlier)}
+    links = [_clean(u) for u in URL.findall(answer)]
+    numbers = NUMBER.findall(URL.sub(" ", answer))
+    return list(dict.fromkeys(f for f in links + numbers if f not in seen))
 
 
 def _clean(url: str) -> str:
@@ -66,23 +78,20 @@ def _clean(url: str) -> str:
 def finalize(answer: str, sources: list[Passage], called: list[str] = ()) -> tuple[str, list[Passage]]:
     """Return (final answer text, passages it cites). called is the tools the agent
     called this turn, in order."""
-    said_not_sure = "not sure" in answer.lower()
-    if not called and not sources and not said_not_sure:
-        return INTRO, []
-    if not sources:
-        return not_sure(called), []
-
     by_url: dict[str, Passage] = {}
     for p in sources:
         by_url.setdefault(p["source_url"], p)
 
     cited: list[str] = []
+    sites = {SITES[name][1] for name in called if name in SITES}
 
     def keep_or_drop(match: re.Match) -> str:
         url = _clean(match.group(0))
         if url in by_url:
             if url not in cited:
                 cited.append(url)
+            return match.group(0)
+        if url in sites:  # where to look, from a lookup that found nothing: kept, not a source
             return match.group(0)
         return "[link removed: not from a source]"
 
@@ -106,11 +115,9 @@ def finalize(answer: str, sources: list[Passage], called: list[str] = ()) -> tup
 
     text = URL.sub(keep_or_drop, answer).strip()
 
-    if not cited and "not sure" in text.lower():
-        return not_sure(called), []
-
-    # A clarifying question ("Which Professor Kim?") cites nothing, so don't pad it with sources.
-    if not cited and text.endswith("?"):
+    # Nothing to list: no sources, or the answer cites none and says it found nothing, or asks
+    # a clarifying question ("Which Professor Kim?") or chats ("Anything else?").
+    if not sources or not cited and (DECLINED.search(text) or text.endswith("?")):
         return text, []
 
     # If the model cited nothing, list everything it was given.
