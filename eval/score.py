@@ -10,8 +10,9 @@ prints one line per file plus a TOTAL line:
 
 - cited the expected page: the answer's sources include the question's source_url
   (or one of its also_accept pages)
-- said not sure correctly: a NOT_SURE question got "not sure" and cited nothing
-- wrongly not sure: an answerable question got "not sure"
+- said not sure correctly: a NOT_SURE question declined: it said "not sure", or opened
+  by declining in its own words ("I couldn't find that", agent.checks.declines)
+- wrongly not sure: an answerable question declined
 - errors: the answer function raised (counted as a miss; the run keeps going)
 
 Questions tagged known-gap (their page isn't collected yet) are skipped.
@@ -73,6 +74,15 @@ def _add_root_to_path() -> None:
     """`python eval/score.py` puts eval/ on the path, not the repo root, so `agent` can't be imported."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
+
+
+def declined(answer: str) -> bool:
+    """Whether the answer declines: "not sure", or the agent's own words for it (#156).
+    agent.checks is standard library only, so this works with --dummy too."""
+    _add_root_to_path()
+    from agent.checks import declines
+
+    return "not sure" in answer.lower() or declines(answer)
 
 
 def agent_answer(question: str, question_id: str | None = None) -> dict:
@@ -207,7 +217,7 @@ def score(questions: list[dict], answer_fn) -> dict:
                 result = answer_fn(q["question"])
             sources = result["sources"]
             cited = {normalize_url(p["source_url"]) for p in sources if p.get("source_url")}
-            said_not_sure = "not sure" in result["answer"].lower()
+            said_not_sure = declined(result["answer"])
         except Exception as err:  # a crash is a miss, not the end of the run
             counts["errors"] += 1
             print(f"{q['id']}: error: {type(err).__name__}: {err}", file=sys.stderr)

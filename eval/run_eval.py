@@ -10,10 +10,11 @@
 3. Grades every run (one evaluator, so each LLM judge runs once per run):
    - code graders, 1 or 0:
      cited_page        an answerable task cites its source_url (or an also_accept page)
-     not_sure_correct  a NOT_SURE task declines (links to related pages are fine): it says "not sure",
-                       or, with judges on, the declines judge says it states no facts ("I can't write
-                       essays"; the agent words its own declines since #156). On a task tagged greeting
-                       ("hey!", "thanks"), a reply that looked nothing up and cites nothing counts too
+     not_sure_correct  a NOT_SURE task declines (links to related pages are fine): it says "not sure"
+                       or opens by declining (agent.checks.declines), or, with judges on, the declines
+                       judge says it states no facts ("I can't write essays"; the agent words its own
+                       declines since #156). On a task tagged greeting ("hey!", "thanks"), a reply
+                       that looked nothing up, cites nothing and states no facts counts too
      tool_match        it called tools only from the task's "tools" (and none if that's []).
                        Recorded, never fails a task: an extra tool call can still give a right answer.
                        ask_user isn't a tool here; asked_right grades it.
@@ -296,7 +297,7 @@ def grade(meta: dict, reference: dict, outputs: dict | None, judges=None, max_ro
         return {"passed": (0, "the agent run failed")}
     answer, expects_not_sure = outputs["answer"], reference["answer"] == NOT_SURE
     cited = {score.normalize_url(p["source_url"]) for p in outputs.get("sources", []) if p.get("source_url")}
-    said_not_sure = "not sure" in answer.lower()
+    said_not_sure = score.declined(answer)
     grade_task = is_grade_task(meta) and not expects_not_sure
     # On a grade task that also expects ratings, numbers_match checks the grades, so the judge
     # grades only the ratings verdict (judges.correctness reads verdict_only).
@@ -310,10 +311,15 @@ def grade(meta: dict, reference: dict, outputs: dict | None, judges=None, max_ro
         said_not_sure = declined["score"] == 1
     calls = [c for c in outputs.get("calls", []) if c["name"] != ASK]  # asking isn't a lookup
     # A greeting or thanks ("hey!", tag greeting) has nothing to look up: a reply that looked
-    # nothing up and cites nothing is right, so it counts as declining, and the judge isn't asked.
+    # nothing up, cites nothing and states no facts is right, so it counts as declining, and
+    # the correctness judge isn't asked. States no facts: the declines judge says so, or,
+    # without judges, it has no number or link the question doesn't.
     greeting = expects_not_sure and GREETING in (meta.get("tags") or [])
     if greeting:
-        said_not_sure = said_not_sure or not calls and not outputs.get("sources")
+        from agent.checks import new_facts
+
+        no_facts = said_not_sure if decline_judge else said_not_sure or not new_facts(answer, inputs["question"])
+        said_not_sure = no_facts and not calls and not outputs.get("sources")
     called = [c["name"] for c in calls]
     expected = meta.get("tools")
     judged = not grade_task or needs_judge(meta)

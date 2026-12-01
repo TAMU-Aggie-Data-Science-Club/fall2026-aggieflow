@@ -199,7 +199,7 @@ def test_a_failed_agent_run_fails_the_task():
 
 
 def test_a_decline_in_the_agents_own_words_counts_with_the_declines_judge():
-    out = {"answer": "I can't write essays for you, but I can look up the Student Rules.",
+    out = {"answer": "Essays aren't something I do, but I can look up the Student Rules.",
            "sources": [], "documents": [], "calls": []}
     meta = {"tools": [], "tags": ["no-tool"]}
     assert run_eval.grade(meta, NOT_SURE_REF, out, None)["passed"][0] == 0  # no judge: "not sure" only
@@ -222,6 +222,15 @@ def test_a_greeting_passes_without_lookups_and_skips_the_judge():
     # without the tag, a chatty reply still isn't a decline
     other = run_eval.grade({"tools": [], "tags": ["no-tool"]}, NOT_SURE_REF, hello, [judge("correctness", 0)])
     assert other["passed"][0] == 0
+    # a greeting with a made-up fact doesn't count: the declines judge, or the code check without judges
+    facts = {**hello, "answer": "Howdy! Fun fact: you get 4 Q-drops."}
+    greeting_meta = {"tools": [], "tags": ["greeting"]}
+    assert run_eval.grade(greeting_meta, NOT_SURE_REF, facts, None)["passed"][0] == 0
+    judged = run_eval.grade(greeting_meta, NOT_SURE_REF, facts, [judge("declines", 0), judge("correctness", 1)])
+    assert judged["passed"][0] == 0
+    chatty = {**hello, "answer": "Howdy! Fun fact: the Aggies are great."}
+    assert run_eval.grade(greeting_meta, NOT_SURE_REF, chatty, [judge("declines", 0)])["passed"][0] == 0
+    assert run_eval.grade(greeting_meta, NOT_SURE_REF, hello, [judge("declines", 1)])["passed"][0] == 1
     # a greeting that went and looked something up doesn't count
     looked = {**hello, "calls": [{"round": 1, "name": "search_registrar", "args": {}, "error": False}]}
     assert run_eval.grade({"tools": [], "tags": ["greeting"]}, NOT_SURE_REF, looked, None)["passed"][0] == 0

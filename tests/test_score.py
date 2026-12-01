@@ -437,3 +437,10 @@ class RealAgentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_declines_in_the_agents_own_words_count():
+    # the agent words its own declines (#156): not only "not sure"
+    assert score.declined("I couldn't find that in the Student Rules.")
+    assert score.declined("I'm not sure.")
+    assert not score.declined("If you don't know your password, reset it online.")

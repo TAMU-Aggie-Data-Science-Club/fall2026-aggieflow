@@ -10,13 +10,15 @@ normalize trims it to earlier questions and final answers before each turn, and
 ask pauses the turn (interrupt) until the student answers. Without one, ask ends
 the turn with the question as the answer.
 
-The model writes every reply; check only removes links no tool returned, and sends a
-reply that states new facts without any sources back to the model (MAX_RETRIES).
+The model writes every reply; check only removes links no tool returned, and sends an
+empty reply, or one that states new facts without any sources, back to the model
+(MAX_RETRIES). Which facts are new, the model decides in a separate call (fact_checker).
 The agent loops until it answers or hits MAX_ROUNDS. Every tool call the model
 makes in one turn runs at the same time, whatever group the tool belongs to.
 """
 
 import json
+import logging
 import os
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
@@ -26,7 +28,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from agent.checks import finalize, new_facts, tools_called, where_to_look
+from agent.checks import finalize, tools_called, unsupported, where_to_look
 from agent.state import State
 from agent.tools import ALL_TOOLS
 
@@ -34,6 +36,8 @@ DEFAULT_MODEL = "google_genai:gemini-3.5-flash-lite"
 MAX_ROUNDS = 4
 MAX_HISTORY = 10  # earlier messages kept (5 turns); older ones are dropped
 MAX_RETRIES = 2  # times check sends back a reply with made-up facts before letting it through
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are AggieFlow, an assistant for Texas A&M students.
 Answer only from what your tools return. Never use outside knowledge.
@@ -89,6 +93,31 @@ OUT_OF_ROUNDS = (
 UNCHECKED = ("Your reply above states {facts}, which no tool returned this turn and the "
              "conversation doesn't have. Look it up with your tools, or say you couldn't find it, "
              "without those facts.")
+
+EMPTY = "Your reply above was empty. Reply to the student's last message."
+
+# After MAX_RETRIES empty replies: the student still gets an answer.
+NO_REPLY = "I'm not sure."
+
+FACT_CHECK = """You check a Texas A&M student-help assistant's reply before the student sees it.
+No tool returned anything for this reply, so it may only repeat what the conversation
+already says.
+
+List every fact in the reply that the conversation doesn't state: a number, date, name,
+rule, link, or claim about Texas A&M or the question's topic ("The Aggies won.", "You get
+four Q-drops."). Don't list:
+- greetings, thanks, reactions, offers to help, or opinions about the chat
+- saying it's not sure, couldn't find it, or can't do something
+- suggesting a website or office the student could check
+- what the assistant can look up
+- the student's own words, list numbering, or a rewording or rounding of what the
+  conversation says (a 2.81 GPA as "about 2.8")
+
+Conversation:
+{earlier}
+
+Reply:
+{reply}"""
 
 def history_messages(history: list[dict]) -> list:
     """Earlier turns as chat messages: only the question and answer text, without
@@ -205,6 +234,34 @@ def default_model():
     return init_chat_model(model_name(), temperature=TEMPERATURE)
 
 
+class NewFacts(BaseModel):
+    """Facts in the reply that the conversation doesn't state."""
+
+    facts: list[str] = Field(default_factory=list,
+                             description="Each new fact, in a few words. Empty if there are none.")
+
+
+def fact_checker(model):
+    """fact_check(reply, earlier, looked_up) -> the facts reply states that earlier (the
+    conversation so far) doesn't. Asks model, with structured output; a model that can't
+    (a test fake) or a call that fails falls back to code (checks.unsupported)."""
+    try:
+        structured = model.with_structured_output(NewFacts)
+    except (AttributeError, NotImplementedError):
+        structured = None
+
+    def fact_check(reply: str, earlier: str, looked_up: bool) -> list[str]:
+        if structured is not None:
+            try:
+                result = structured.invoke(FACT_CHECK.format(earlier=earlier or "(none)", reply=reply))
+                return [f for f in result.facts if f.strip()]
+            except Exception:
+                logger.warning("Fact check failed; using the code check", exc_info=True)
+        return unsupported(reply, earlier, looked_up)
+
+    return fact_check
+
+
 def make_agent_node(model):
     with_tools = model.bind_tools([*ALL_TOOLS, ask_user])
 
@@ -212,7 +269,9 @@ def make_agent_node(model):
         messages = [SystemMessage(SYSTEM_PROMPT), *state["messages"]]
         retry = state.get("retry")
         if retry:  # check sent back the last reply: show it with the note, just for this call
-            messages += [AIMessage(retry["draft"]), HumanMessage(retry["note"])]
+            if retry["draft"]:
+                messages.append(AIMessage(retry["draft"]))
+            messages.append(HumanMessage(retry["note"]))
         rounds = state.get("rounds", 0)
         if rounds < MAX_ROUNDS:
             reply = with_tools.invoke(messages)
@@ -296,27 +355,36 @@ def make_ask_node(pause: bool):
     return ask
 
 
-def check(state: State) -> dict:
-    """The final answer and the passages it cites. The model's reply is replaced by the
-    answer as the student sees it (without the Sources list), so a thread's later turns
-    read what was shown, not links that were removed.
+def make_check_node(fact_check):
+    def check(state: State) -> dict:
+        """The final answer and the passages it cites. The model's reply is replaced by the
+        answer as the student sees it (without the Sources list), so a thread's later turns
+        read what was shown, not links that were removed.
 
-    A reply with no sources that states numbers or links the conversation doesn't have
-    (a made-up fact) goes back to the model instead, up to MAX_RETRIES times: it's
-    dropped from the thread and the model sees it once more with a note to look it up
-    or say it couldn't find it."""
-    messages = state["messages"]
-    reply, sources = messages[-1], state.get("sources") or []
-    retries = state.get("retries", 0)
-    if not sources and retries < MAX_RETRIES:
-        facts = new_facts(reply.text, "\n".join(m.text for m in messages[:-1]))
-        if facts:
-            note = UNCHECKED.format(facts=", ".join(facts))
-            return {"messages": [RemoveMessage(id=reply.id)], "retries": retries + 1,
-                    "retry": {"draft": reply.text, "note": note}}
-    text, cited = finalize(reply.text, sources, tools_called(messages))
-    shown = AIMessage(text.split("\n\nSources:\n")[0], id=reply.id)
-    return {"answer": text, "cited": cited, "messages": [shown]}
+        An empty reply, or one with no sources that states facts the conversation doesn't
+        have (fact_check: a made-up fact), goes back to the model instead, up to MAX_RETRIES
+        times: it's dropped from the thread and the model sees it once more with a note to
+        look it up or say it couldn't find it. An empty reply after that becomes NO_REPLY."""
+        messages = state["messages"]
+        reply, sources = messages[-1], state.get("sources") or []
+        retries = state.get("retries", 0)
+        earlier = "\n".join(m.text for m in messages[:-1])
+        called = tools_called(messages)
+        if retries < MAX_RETRIES:
+            note = None
+            if not reply.text.strip():
+                note = EMPTY
+            elif not sources:
+                facts = fact_check(reply.text, earlier, any(name != ASK for name in called))
+                note = facts and UNCHECKED.format(facts=", ".join(facts))
+            if note:
+                return {"messages": [RemoveMessage(id=reply.id)], "retries": retries + 1,
+                        "retry": {"draft": reply.text, "note": note}}
+        text, cited = finalize(reply.text.strip() or NO_REPLY, sources, called, earlier)
+        shown = AIMessage(text.split("\n\nSources:\n")[0], id=reply.id)
+        return {"answer": text, "cited": cited, "messages": [shown]}
+
+    return check
 
 
 def after_check(state: State) -> str:
@@ -324,14 +392,15 @@ def after_check(state: State) -> str:
     return "agent" if state.get("retry") else END
 
 
-def build_graph(model=None, checkpointer=None):
+def build_graph(model=None, checkpointer=None, fact_check=None):
+    """fact_check: see fact_checker; by default it asks model."""
     model = model or default_model()
     graph = StateGraph(State)
     graph.add_node("normalize", normalize)
     graph.add_node("agent", make_agent_node(model))
     graph.add_node("tools", make_tools_node())
     graph.add_edge("tools", "agent")
-    graph.add_node("check", check)
+    graph.add_node("check", make_check_node(fact_check or fact_checker(model)))
     graph.add_node("ask", make_ask_node(pause=checkpointer is not None))
     graph.add_edge("ask", "agent" if checkpointer is not None else END)
 

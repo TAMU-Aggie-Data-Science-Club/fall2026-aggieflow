@@ -9,7 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent import data, grades
-from agent.checks import finalize, new_facts
+from agent.checks import declines, finalize, new_facts, unsupported
 from agent.graph import build_graph
 from agent.run import answer, answer_stream
 
@@ -59,6 +59,58 @@ def test_new_facts_are_numbers_and_links_the_conversation_does_not_have():
     assert new_facts("He gives 40% A's (https://made-up.example.com).", earlier) == [
         "https://made-up.example.com", "40"]
     assert new_facts("Howdy! What can I help you with?", "") == []
+
+
+# --- review of #158: what the checks catch and keep -------------------------------
+
+def test_new_facts_catch_numbers_written_as_words():
+    assert new_facts("You get four Q-drops.", "how many q drops do i get") == ["four"]
+    assert new_facts("Yep, four of them.", "You get 4 Q-drops (https://student-rules.tamu.edu/rule01/).") == []
+    assert new_facts("Which one do you mean?", "") == []  # "one" isn't a count
+
+
+def test_list_numbering_and_rounding_are_not_new_facts():
+    earlier = "MATH 151 averages a 2.81 GPA and 38.6% A's."
+    assert new_facts("1. Study early\n2. Go to office hours", "how do i pass math 151") == []
+    assert new_facts("So about a 2.8 GPA, or roughly 39% A's.", earlier) == []
+    assert new_facts("So about a 3.1 GPA.", earlier) == ["3.1"]
+
+
+def test_a_reply_after_a_lookup_that_found_nothing_must_decline():
+    # code fallback for the model check: "The Aggies won." states a fact with no number
+    assert unsupported("The Aggies won.", "who won the 1998 game\nNo results.", looked_up=True)
+    assert unsupported("I couldn't find that one.", "who won\nNo results.", looked_up=True) == []
+    assert unsupported("Howdy! What can I help with?", "hey", looked_up=False) == []
+
+
+def test_declines_needs_the_first_person_near_the_start():
+    assert declines("I'm not sure. Try the Registrar.")
+    assert declines("Sorry! I couldn't find that in the Student Rules.")
+    assert declines("Not sure.")
+    assert not declines("If you don't know your password, reset it at the password page.")
+    assert not declines("Fall classes begin August 20. Summer has two sessions. I'm not sure about winter.")
+
+
+def test_an_answer_that_mentions_not_knowing_keeps_its_sources():
+    text, cited = finalize("If you don't know your password, you can reset it online.", [RULE])
+    assert "Sources:" in text and cited == [RULE]
+
+
+def test_a_link_from_an_earlier_answer_is_kept_in_a_follow_up():
+    earlier = "how many q drops\nYou get four (https://student-rules.tamu.edu/rule01/)."
+    reply = "Same page: https://student-rules.tamu.edu/rule01/ has the details."
+    text, cited = finalize(reply, [], [], earlier)
+    assert text == reply and cited == []
+    # a link the conversation doesn't have is still removed
+    assert "link removed" in finalize("See https://made-up.example.com.", [], [], earlier)[0]
+
+
+def test_links_match_with_or_without_a_trailing_slash():
+    reply = "I couldn't find that. Try the Student Rules (https://student-rules.tamu.edu/)."
+    text, _ = finalize(reply, [], ["search_student_rules"])
+    assert text == reply
+    text, cited = finalize("Four (https://student-rules.tamu.edu/rule01).", [RULE])
+    assert "link removed" not in text and cited == [RULE]
 
 
 def test_link_not_from_a_source_is_removed():
@@ -340,7 +392,7 @@ def test_a_turn_that_failed_partway_is_dropped_from_the_thread():
 
     model = FailsOnce([
         AIMessage("", tool_calls=[call("search_student_rules", {"query": "q drops"}, "c1")]),
-        AIMessage("Four."),  # the retry answers without a lookup
+        AIMessage("I'm not sure."),  # the retry answers without a lookup
     ])
     graph = thread_graph(model)
     with pytest.raises(RuntimeError):
@@ -394,6 +446,79 @@ def test_a_made_up_fact_can_turn_into_couldnt_find_it():
                            AIMessage("I'm not sure; I couldn't look up dining hours. Dining services' site has them.")])
     result = answer("when does sbisa open", graph=build_graph(model))
     assert result["answer"].startswith("I'm not sure; I couldn't look up") and result["sources"] == []
+
+
+def test_a_made_up_fact_without_numbers_is_sent_back_by_the_model_check():
+    # "You get four Q-drops" or "The Aggies won.": the fact check (the model) finds it
+    checked = []
+
+    def fact_check(reply, earlier, looked_up):
+        checked.append(reply)
+        return ["the Aggies won"] if reply == "The Aggies won." else []
+
+    model = RecordingModel([
+        AIMessage("", tool_calls=[call("search_student_rules", {"query": "1998 football game"}, "1")]),
+        AIMessage("The Aggies won."),
+        AIMessage("I'm not sure; I couldn't find that game. Try 12th Man's site."),
+    ])
+    result = answer("who won the 1998 game", graph=build_graph(model, fact_check=fact_check))
+    assert result["answer"].startswith("I'm not sure; I couldn't find that game")
+    assert checked == ["The Aggies won.", result["answer"]]
+    assert "the Aggies won" in model.seen[2][-1].text
+
+
+def test_the_aggies_won_is_sent_back_by_the_code_check_too():
+    # a model with no structured output (this fake), or a failed fact-check call: the code check
+    model = ScriptedModel([
+        AIMessage("", tool_calls=[call("search_student_rules", {"query": "1998 football game"}, "1")]),
+        AIMessage("The Aggies won."),
+        AIMessage("I couldn't find that game."),
+    ])
+    assert answer("who won the 1998 game", graph=build_graph(model))["answer"] == "I couldn't find that game."
+
+
+def test_the_fact_check_asks_the_model_and_falls_back_to_code_when_it_fails():
+    from agent.graph import NewFacts, fact_checker
+
+    class Structured:
+        def __init__(self, result):
+            self.result, self.prompts = result, []
+
+        def invoke(self, prompt):
+            self.prompts.append(prompt)
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    class Model:
+        def __init__(self, result):
+            self.structured = Structured(result)
+
+        def with_structured_output(self, schema):
+            assert schema is NewFacts
+            return self.structured
+
+    model = Model(NewFacts(facts=["you get four Q-drops"]))
+    assert fact_checker(model)("You get four Q-drops.", "how many q drops", False) == ["you get four Q-drops"]
+    assert "You get four Q-drops." in model.structured.prompts[0]
+    assert "how many q drops" in model.structured.prompts[0]
+    # the call fails: the code check still catches "four"
+    assert fact_checker(Model(RuntimeError("quota")))("You get four Q-drops.", "how many q drops", False) == ["four"]
+
+
+def test_an_empty_reply_is_sent_back():
+    model = RecordingModel([AIMessage(""), AIMessage("Howdy! What can I help with?")])
+    result = answer("hey", graph=build_graph(model))
+    assert result["answer"] == "Howdy! What can I help with?"
+    assert "was empty" in model.seen[1][-1].text
+    assert not [m for m in model.seen[1] if isinstance(m, AIMessage) and not m.text]  # no empty draft
+
+
+def test_a_reply_that_stays_empty_still_says_something():
+    from agent.graph import MAX_RETRIES, NO_REPLY
+
+    model = ScriptedModel([AIMessage("") for _ in range(MAX_RETRIES + 1)])
+    assert answer("hey", graph=build_graph(model))["answer"] == NO_REPLY
 
 
 def test_a_reply_still_making_facts_up_goes_through_after_the_retries():
@@ -546,6 +671,22 @@ def test_answer_stream_yields_text_and_each_lookup_then_the_same_result_as_answe
     assert kind == "result"
     expected = answer("easiest chem 107 prof and how many q drops", graph=build_graph(ScriptedModel(two_rounds())))
     assert streamed == expected
+
+
+def test_answer_stream_never_shows_a_draft_that_was_sent_back():
+    replies = [AIMessage("You get 6 Q-drops."),  # made up: sent back
+               AIMessage("", tool_calls=[call("search_student_rules", {"query": "q-drop limit"}, "1")]),
+               AIMessage("You get four Q-drops (https://student-rules.tamu.edu/rule01/).")]
+    events = list(answer_stream("how many q drops do i get", graph=build_graph(ScriptedModel(replies))))
+    texts = [value["delta"] for kind, value in events if kind == "text"]
+    assert texts == ["You get four Q-drops (https://student-rules.tamu.edu/rule01/)."]
+    assert events[-1][1]["answer"].startswith("You get four Q-drops")
+
+
+def test_answer_stream_shows_a_reply_without_lookups_once_it_is_checked():
+    events = list(answer_stream("hey", graph=build_graph(ScriptedModel([AIMessage("Howdy!")]))))
+    assert [kind for kind, _ in events] == ["text", "result"]
+    assert events[0][1]["delta"] == "Howdy!"
 
 
 def test_answer_stream_returns_the_question_when_the_agent_asks_which_one():

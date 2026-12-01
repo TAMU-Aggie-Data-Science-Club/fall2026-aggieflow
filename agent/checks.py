@@ -1,21 +1,27 @@
 """Checks that run in code after the model answers. No model calls here, and no fixed
 replies: the model writes every answer, greetings and "couldn't find it" included (#156).
 
-1. new_facts: a reply with no sources that states a number or link the conversation
-   doesn't already have. The graph sends it back to the model to look it up or say it
-   couldn't find it (agent/graph.py check).
+1. unsupported / new_facts: a reply with no sources that states a number or link the
+   conversation doesn't already have. agent/graph.py check asks the model which facts are
+   new and uses these only when that call fails; it sends such a reply back to the model
+   to look it up or say it couldn't find it.
 2. A passage id, or a bare site name like (anex.us) when only one source is
    from that site, cited in place of a link becomes that link.
    Any link in the answer that no tool returned is removed. The site a called tool
-   searches (SITES, given to the model when a lookup finds nothing) is allowed too.
-3. A "Sources:" list is added, unless the answer cites nothing and declines or asks a
-   question. Live data says when it was fetched.
+   searches (SITES, given to the model when a lookup finds nothing) and links already in
+   the conversation are allowed too.
+3. A "Sources:" list is added, unless the answer cites nothing and opens by declining or
+   is just a question. Live data says when it was fetched.
 """
 
+from __future__ import annotations
+
 import re
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from agent.state import Passage
+if TYPE_CHECKING:  # standard library only at run time, so eval/score.py can use declines()
+    from agent.state import Passage
 
 # Where to look when a lookup finds nothing: the site each tool searches. The tools node
 # tells the model, so it can point the student there in its own words.
@@ -55,43 +61,109 @@ BARE_SITE = re.compile(r"\(((?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+)\)", re.IGNORE
 
 NUMBER = re.compile(r"\d+(?:[.,:]\d+)*")
 
-# The model saying it found nothing ("I'm not sure", "I couldn't find..."): no Sources list then.
-DECLINED = re.compile(r"not sure|couldn[’']?t find|could not find|don[’']?t know|wasn[’']?t able to find",
-                      re.IGNORECASE)
+# "1. ..." or "2) ..." at the start of a line: list numbering, not a fact.
+LIST_NUMBER = re.compile(r"(?m)^\s*\d+[.)]\s+")
+
+# Number words a made-up count is written with ("You get four Q-drops"). Not "one": it's
+# mostly a pronoun ("this one").
+NUMBER_WORDS = {"zero": "0", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+                "seven": "7", "eight": "8", "nine": "9", "ten": "10", "eleven": "11", "twelve": "12"}
+NUMBER_WORD = re.compile(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", re.IGNORECASE)
+
+# The model saying, in the first person, that it found nothing or can't help ("I'm not
+# sure", "I couldn't find...", "I can't write essays"). "If you don't know your password"
+# isn't one.
+DECLINED = re.compile(
+    r"\bI(?:[’']m| am) not sure"
+    r"|\bI (?:couldn[’']?t|could not|can[’']?t|cannot|wasn[’']?t able to|was not able to|didn[’']?t)"
+    r" (?:find|look|locate|help|do|write|answer|check|access|get)"
+    r"|\bI don[’']?t (?:know|have)"
+    r"|^(?:sorry,? )?not sure",  # "Not sure." on its own
+    re.IGNORECASE)
+
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def declines(answer: str) -> bool:
+    """Whether the answer opens by declining: its first two sentences say, in the first
+    person, that it's not sure, couldn't find it or can't help. A decline later on ("...
+    I'm not sure about summer") hedges an answer instead."""
+    return any(DECLINED.search(s) for s in SENTENCE_END.split(answer.strip())[:2])
+
+
+def asks_only(answer: str) -> bool:
+    """Whether the answer is just one question ("Which Professor Kim: Math or Finance?")."""
+    text = answer.strip()
+    return text.endswith("?") and "\n" not in text and len(SENTENCE_END.split(text)) == 1
 
 
 def new_facts(answer: str, earlier: str) -> list[str]:
-    """Numbers and links in answer that earlier (the conversation so far: questions,
-    answers, tool results) doesn't have. Used when no tool returned a passage: then every
-    new number or link is something the model made up, while repeating what was already
-    said, or the student's own course number, is fine."""
-    seen = set(NUMBER.findall(earlier)) | {_clean(u) for u in URL.findall(earlier)}
-    links = [_clean(u) for u in URL.findall(answer)]
-    numbers = NUMBER.findall(URL.sub(" ", answer))
-    return list(dict.fromkeys(f for f in links + numbers if f not in seen))
+    """Numbers (digits or words like "four") and links in answer that earlier (the
+    conversation so far: questions, answers, tool results) doesn't have. Used when no tool
+    returned a passage: then every new number or link is something the model made up,
+    while repeating what was already said, or the student's own course number, is fine.
+    List numbering and a rounding of an earlier number (2.81 as 2.8) aren't new."""
+    seen = set(NUMBER.findall(earlier)) | {_key(u) for u in URL.findall(earlier)}
+    seen_words = {w.lower() for w in NUMBER_WORD.findall(earlier)}
+    decimals = [float(n) for n in NUMBER.findall(earlier) if re.fullmatch(r"\d+\.\d+", n)]
+    links = [_clean(u) for u in URL.findall(answer) if _key(u) not in seen]
+    text = LIST_NUMBER.sub("", URL.sub(" ", answer))
+    numbers = [n for n in NUMBER.findall(text) if n not in seen and not _rounds(n, decimals)]
+    words = [w for w in NUMBER_WORD.findall(text)
+             if w.lower() not in seen_words and NUMBER_WORDS[w.lower()] not in seen]
+    return list(dict.fromkeys(links + numbers + words))
+
+
+def _rounds(number: str, decimals: list[float]) -> bool:
+    """Whether number is one of decimals rounded to fewer places (2.8 or 3 for 2.81)."""
+    if not re.fullmatch(r"\d+(?:\.\d+)?", number):
+        return False
+    places = len(number.partition(".")[2])
+    return any(abs(round(d, places) - float(number)) < 1e-9 for d in decimals)
+
+
+def unsupported(answer: str, earlier: str, looked_up: bool) -> list[str]:
+    """The code-only stand-in for agent/graph.py's model check (when that call fails): the
+    new numbers and links, and, after a lookup that found nothing ("The Aggies won."), an
+    answer that doesn't decline."""
+    facts = new_facts(answer, earlier)
+    if looked_up and not facts and not declines(answer):
+        facts = ["an answer, though the lookup found nothing"]
+    return facts
 
 
 def _clean(url: str) -> str:
     return url.rstrip(".,;:")
 
 
-def finalize(answer: str, sources: list[Passage], called: list[str] = ()) -> tuple[str, list[Passage]]:
+def _key(url: str) -> str:
+    """A link to compare by: https://anex.us/ and https://anex.us are the same page."""
+    return _clean(url).rstrip("/")
+
+
+def finalize(answer: str, sources: list[Passage], called: list[str] = (),
+             earlier: str = "") -> tuple[str, list[Passage]]:
     """Return (final answer text, passages it cites). called is the tools the agent
-    called this turn, in order."""
+    called this turn, in order. earlier is the conversation before this answer: links it
+    has (an earlier answer's source) can be repeated."""
     by_url: dict[str, Passage] = {}
     for p in sources:
         by_url.setdefault(p["source_url"], p)
+    by_key = {_key(url): url for url in by_url}
 
     cited: list[str] = []
-    sites = {SITES[name][1] for name in called if name in SITES}
+    allowed = {_key(SITES[name][1]) for name in called if name in SITES}
+    allowed |= {_key(u) for u in URL.findall(earlier)}
 
     def keep_or_drop(match: re.Match) -> str:
-        url = _clean(match.group(0))
-        if url in by_url:
-            if url not in cited:
-                cited.append(url)
+        key = _key(match.group(0))
+        if key in by_key:
+            if by_key[key] not in cited:
+                cited.append(by_key[key])
             return match.group(0)
-        if url in sites:  # where to look, from a lookup that found nothing: kept, not a source
+        # where to look, from a lookup that found nothing, or a link the conversation already
+        # has: kept, not a source
+        if key in allowed:
             return match.group(0)
         return "[link removed: not from a source]"
 
@@ -115,9 +187,9 @@ def finalize(answer: str, sources: list[Passage], called: list[str] = ()) -> tup
 
     text = URL.sub(keep_or_drop, answer).strip()
 
-    # Nothing to list: no sources, or the answer cites none and says it found nothing, or asks
-    # a clarifying question ("Which Professor Kim?") or chats ("Anything else?").
-    if not sources or not cited and (DECLINED.search(text) or text.endswith("?")):
+    # Nothing to list: no sources, or the answer cites none and opens by saying it found
+    # nothing, or is just a question ("Which Professor Kim?").
+    if not sources or not cited and (declines(text) or asks_only(text)):
         return text, []
 
     # If the model cited nothing, list everything it was given.
