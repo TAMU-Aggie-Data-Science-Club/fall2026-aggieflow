@@ -38,7 +38,7 @@ Files with any other prefix, like `extra-<name>.jsonl`, set `tools` on every lin
 
 **Tags:**
 - `no-tool`: the agent shouldn't call a tool.
-- `greeting`: a greeting or thanks on a `NOT_SURE` task. The agent's intro counts as the right reply, and the judge isn't asked.
+- `greeting`: a greeting or thanks on a `NOT_SURE` task. A reply that looked nothing up, cites nothing and states no facts counts as the right reply (the agent writes its own greeting since #156). States no facts: the `declines` judge says so, or, with no judges, it has no number or link the question doesn't. The `correctness` judge isn't asked.
 - `multi-tool`: needs two tools.
 - `paraphrase`: shares no distinctive words with its page.
 - `shorthand`: uses student shorthand ("qdrop", "hrs", "ESA").
@@ -64,7 +64,7 @@ Questions copied from a page share its words, which makes keyword search look be
 |---|---|
 | `correctness` | the answer against the question's reference `answer`. A `NOT_SURE` reference means the answer should decline. |
 | `relevance` | whether the answer addresses the question |
-| `groundedness` | whether every claim is in the retrieved passages. The agent's standard "I'm not sure" answer counts as grounded with no LLM call; a hedged answer is still judged. |
+| `groundedness` | whether every claim is in the retrieved passages. A separate `declines` judge asks first whether the answer states no facts (it declines, says it couldn't find it, or only chats); if so it counts as grounded. A hedged answer is still judged. This is one extra judge call per run (#156). |
 | `retrieval_relevance` | whether the retrieved passages answer the question. With no passages, the score is `None`. |
 
 The judge model is `groq:qwen/qwen3.8-27b` at temperature 0, which is a different model family from the agent's Gemini. If you change it, calibrate again.
@@ -87,7 +87,7 @@ uv run python eval/run_eval.py --mode keyword --repetitions 3
 - **Code graders** (1 or 0):
   - `cited_page`
   - `tool_match`: the agent called only the task's expected tools. Recorded but never fails a task, since an extra tool call can still give a right answer.
-  - `not_sure_correct`: a `NOT_SURE` task's answer says "not sure". Linking related pages is fine.
+  - `not_sure_correct`: a `NOT_SURE` task's answer declines. Linking related pages is fine. It counts if it says "not sure" or opens by declining in the first person ("I couldn't find that", `agent.checks.declines`; `eval/score.py` uses the same check), or, with judges on, if the `declines` judge says an answer citing nothing states no facts ("I can't write essays for you"). The agent words its own declines since #156. The `declines` judge always runs with the judges, even with `--judges correctness`.
   - `numbers_match`, on grade tasks (expected tools include `get_course_grades` or `get_professor_grades`). Every number the answer states must match the reference or the passages it retrieved: GPA to 2 decimals, % within 1 point, counts within 1%. It must also name the reference's first professor. A short answer passes; a wrong or made-up number fails.
 - **LLM judges:** the four above. `correctness` is skipped on grade tasks, where `numbers_match` grades the answer.
 - **Path metrics:** `rounds`, `tool_call_count`, `redundant_calls`, `tool_error_rate`, `hit_round_limit` and `recovered`. These are recorded but never fail a task.

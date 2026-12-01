@@ -19,12 +19,16 @@ DOC = {"id": "r:1", "title": "Academic Calendar", "source_url": "https://registr
 
 
 class FakeModel:
+    """verdict: one for every call, or a list given in order (the last one repeats)."""
+
     def __init__(self, verdict):
-        self.verdict, self.prompts = verdict, []
+        self.verdicts = [verdict] if isinstance(verdict, str) else list(verdict)
+        self.prompts = []
 
     def invoke(self, prompt):
         self.prompts.append(prompt)
-        return judges.Verdict(reasoning="because", verdict=self.verdict)
+        verdict = self.verdicts.pop(0) if len(self.verdicts) > 1 else self.verdicts[0]
+        return judges.Verdict(reasoning="because", verdict=verdict)
 
 
 @pytest.fixture
@@ -44,12 +48,12 @@ def test_verdict_becomes_score(fake, verdict, score):
 
 
 def test_judges_see_the_passages_and_reference(fake):
-    model = fake("yes")
+    model = fake(["no", "yes"])  # declines: no, so groundedness is judged
     outputs = {"answer": "August 24.", "documents": [DOC]}
     judges.groundedness({"question": "q"}, outputs)
     judges.correctness({"question": "q"}, outputs, {"answer": "Classes begin August 24."})
-    assert DOC["text"] in model.prompts[0] and DOC["source_url"] in model.prompts[0]
-    assert "Classes begin August 24." in model.prompts[1]
+    assert DOC["text"] in model.prompts[1] and DOC["source_url"] in model.prompts[1]
+    assert "Classes begin August 24." in model.prompts[2]
 
 
 def test_not_sure_reference_tells_the_judge_to_expect_declining(fake):
@@ -69,26 +73,29 @@ def test_verdict_only_tells_the_judge_to_ignore_grade_numbers(fake):
     assert "same numbers" in model.prompts[1] and "ignore them completely" not in model.prompts[1]
 
 
-def test_no_passages_skips_the_model(fake):
-    model = fake("yes")
+def test_no_passages_needs_only_the_decline_check(fake):
     q = {"question": "best dining hall"}
-    assert judges.groundedness(q, {"answer": judges.DECLINE, "documents": []})["score"] == 1
+    model = fake("no")  # it states facts
     assert judges.groundedness(q, {"answer": "Sbisa.", "documents": []})["score"] == 0
+    assert len(model.prompts) == 1 and "state no facts" in model.prompts[0]
     assert judges.retrieval_relevance(q, {"answer": "Sbisa.", "documents": []})["score"] is None
-    assert model.prompts == []
+    assert len(model.prompts) == 1
 
 
-def test_declining_is_grounded_without_the_model(fake):
-    model = fake("no")
-    result = judges.groundedness({"question": "q"}, {"answer": judges.DECLINE, "documents": [DOC]})
-    assert result["score"] == 1 and model.prompts == []
+def test_declining_in_its_own_words_is_grounded(fake):
+    # no fixed decline text to match anymore (#156): the declines judge decides
+    model = fake("yes")
+    answer = "Hmm, I couldn't find that one. The Registrar's site might have it."
+    result = judges.groundedness({"question": "q"}, {"answer": answer, "documents": [DOC]})
+    assert result["score"] == 1 and len(model.prompts) == 1
+    assert answer in model.prompts[0]
 
 
 def test_hedged_answer_is_still_judged(fake):
     model = fake("no")
     hedged = "Not sure about summer, but in fall classes begin August 20."
     result = judges.groundedness({"question": "q"}, {"answer": hedged, "documents": [DOC]})
-    assert result["score"] == 0 and len(model.prompts) == 1
+    assert result["score"] == 0 and len(model.prompts) == 2  # declines, then groundedness
 
 
 def test_compare_counts_agreement_and_skips_unknown_and_unlabeled():

@@ -421,7 +421,9 @@ class RealAgentTest(unittest.TestCase):
 
         scripts = {
             "how many q drops do i get": [search("q-drop"), AIMessage(f"Four ({RULE01}).")],
-            "how much is a parking permit": [search("parking permit"), AIMessage("It is $100.")],
+            # $100 isn't in any passage: sent back once, then it says it couldn't find it
+            "how much is a parking permit": [search("parking permit"), AIMessage("It is $100."),
+                                             AIMessage("I'm not sure; I couldn't find the price.")],
         }
         fixtures = ROOT / "tests" / "fixtures" / "processed"
         with mock.patch.dict(os.environ, {"AGGIEFLOW_DATA_DIR": str(fixtures)}):
@@ -435,3 +437,10 @@ class RealAgentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_declines_in_the_agents_own_words_count():
+    # the agent words its own declines (#156): not only "not sure"
+    assert score.declined("I couldn't find that in the Student Rules.")
+    assert score.declined("I'm not sure.")
+    assert not score.declined("If you don't know your password, reset it online.")

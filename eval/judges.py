@@ -20,8 +20,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from agent.checks import INTRO, NOT_SURE as DECLINE  # the agent's fixed replies: intro, and the start of a decline
-
 JUDGE_MODEL = "groq:qwen/qwen3.8-27b"
 TEMPERATURE = 0
 NOT_SURE = "NOT_SURE"
@@ -115,13 +113,33 @@ Answer: {outputs["answer"]}
 Is the answer relevant to the question?""")
 
 
+def declines(inputs: dict, outputs: dict, reference_outputs: dict | None = None) -> dict:
+    """Whether the answer gives no facts: it declines, says it couldn't find it, or only
+    chats ("Howdy! What do you need?"). The agent words these itself (#156), so there's no
+    fixed text to match. groundedness asks this first."""
+    return _judge("declines", f"""You grade a Texas A&M student-help assistant.
+
+Does the answer state no facts at all? "yes" if it only declines, says it is not sure or
+couldn't find the answer, says what it can help with, or chats (a greeting, thanks, a
+reaction), even if it suggests a website or office to check. "no" if it states any fact
+that answers the question: a number, date, name, rule or claim about the topic. A hedged
+answer ("not sure about summer, but in fall classes begin August 20") states a fact: "no".
+
+Question: {inputs["question"]}
+
+Answer: {outputs["answer"]}
+
+Does the answer state no facts?""")
+
+
 def groundedness(inputs: dict, outputs: dict, reference_outputs: dict | None = None) -> dict:
     documents = outputs.get("documents") or []
     answer = outputs["answer"]
-    # A full decline or the intro makes no claims (the model ignored this rule in a prompt). Only
-    # the agent's fixed text: a hedged answer ("not sure about summer, but in fall...") still makes claims.
-    if answer.strip().startswith(DECLINE) or answer.strip() == INTRO:
-        return {"key": "groundedness", "score": 1, "comment": "answer declined, so it makes no claims"}
+    # A decline or chat makes no claims. A separate judge decides that: when it was a rule in
+    # this prompt, the model ignored it (it graded declines against the passages).
+    declined = declines(inputs, outputs)
+    if declined["score"] == 1:
+        return {"key": "groundedness", "score": 1, "comment": f"makes no claims: {declined['comment']}"}
     if not documents:
         return {"key": "groundedness", "score": 0, "comment": "no passages retrieved, but the answer made claims"}
     return _judge("groundedness", f"""You grade a Texas A&M student-help assistant.

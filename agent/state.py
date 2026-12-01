@@ -39,4 +39,6 @@ class State(TypedDict, total=False):
     answer: str
     cited: list[Passage]  # the passages the answer cites
     asked: dict | None  # without a checkpointer: the {prompt, options} the turn ended on
+    retries: int  # times check sent a reply back this turn (agent/graph.py MAX_RETRIES)
+    retry: dict | None  # the reply check sent back, {"draft", "note"}, until the agent answers again
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from langgraph.types import Command
 
-from agent.graph import question_text
+from agent.graph import NO_REPLY, question_text
 from agent.tools import GROUP_OF
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -154,13 +154,16 @@ def answer_stream(question: str, graph=None, metadata: dict | None = None,
       ("text", {"id", "delta"}): the model's words as it writes them. id is the model
           call, so each round's text is its own piece. This is the model's draft: the
           checks can still change it, so the result's "answer" is what to show at the end.
+          Before any tool has returned a passage, check may send the reply back (a made-up
+          fact), so that text is held until check accepts it. A reply sent back, or
+          replaced by NO_REPLY, is never shown: the result has the answer.
       ("step", {"id", "name", "args"}): a tool call as the agent starts it.
       ("output", {"id", "error"}): that tool call finished; error as in tool_calls().
     then ("result", the dict answer() returns). The run is the same one answer() makes,
     checks included, so the result is identical. ask_user isn't a step: it comes back as
     the result's "question"."""
     graph, inputs, config = _start(question, graph, metadata, history, thread_id)
-    state, interrupt = None, None
+    state, interrupt, held = None, None, []
     for mode, chunk in graph.stream(inputs, config=config, stream_mode=["updates", "values", "messages"]):
         if mode == "values":
             state = chunk
@@ -168,15 +171,24 @@ def answer_stream(question: str, graph=None, metadata: dict | None = None,
         if mode == "messages":
             message, info = chunk
             text = message.text if info.get("langgraph_node") == "agent" and message.type in ("ai", "AIMessageChunk") else ""
-            if text:
+            if text and (state or {}).get("sources"):
                 yield "text", {"id": message.id or "", "delta": text}
+            elif text:
+                held.append(("text", {"id": message.id or "", "delta": text}))
             continue
         for node, update in chunk.items():
             if node == "__interrupt__":  # paused on ask_user
                 interrupt = update
                 continue
             messages = update.get("messages", []) if isinstance(update, dict) else []
-            for message in messages if isinstance(messages, list) else [messages]:
+            messages = messages if isinstance(messages, list) else [messages]
+            # Held text goes out when its reply calls a tool (check won't see it) or check
+            # accepts it, and is dropped when check sends the reply back or replaces it.
+            if node == "check" or node == "agent" and any(getattr(m, "tool_calls", None) for m in messages):
+                if node != "check" or not update.get("retry") and update.get("answer") != NO_REPLY:
+                    yield from held
+                held = []
+            for message in messages:
                 for call in getattr(message, "tool_calls", None) or []:
                     if call["name"] != "ask_user":
                         yield "step", {"id": call["id"], "name": call["name"], "args": call["args"]}
