@@ -1,10 +1,10 @@
 """Checks that run in code after the model answers. No model calls here, and no fixed
 replies: the model writes every answer, greetings and "couldn't find it" included (#156).
 
-1. unsupported / new_facts: a reply with no sources that states a number or link the
-   conversation doesn't already have. agent/graph.py check asks the model which facts are
-   new and uses these only when that call fails; it sends such a reply back to the model
-   to look it up or say it couldn't find it.
+1. unsupported / new_facts: a reply with no sources that states a number or link no
+   earlier answer or lookup has (the student's claims don't count). agent/graph.py check
+   asks the model which facts are new and uses these only when that call fails; it sends
+   such a reply back to the model to look it up or say it couldn't find it.
 2. A passage id, or a bare site name like (anex.us) when only one source is
    from that site, cited in place of a link becomes that link.
    Any link in the answer that no tool returned is removed. The site a called tool
@@ -81,6 +81,9 @@ DECLINED = re.compile(
     r"|^(?:sorry,? )?not sure",  # "Not sure." on its own
     re.IGNORECASE)
 
+# "MATH 151". Upper case only, so "get 100" isn't one; the student's words are upper-cased first.
+COURSE = re.compile(r"\b([A-Z]{4})[ -]?(\d{3})\b")
+
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
 
@@ -97,17 +100,20 @@ def asks_only(answer: str) -> bool:
     return text.endswith("?") and "\n" not in text and len(SENTENCE_END.split(text)) == 1
 
 
-def new_facts(answer: str, earlier: str) -> list[str]:
-    """Numbers (digits or words like "four") and links in answer that earlier (the
-    conversation so far: questions, answers, tool results) doesn't have. Used when no tool
+def new_facts(answer: str, earlier: str, student: str = "") -> list[str]:
+    """Numbers (digits or words like "four") and links in answer that earlier (the text
+    that can support it: earlier answers and tool results) doesn't have. Used when no tool
     returned a passage: then every new number or link is something the model made up,
-    while repeating what was already said, or the student's own course number, is fine.
+    while repeating an earlier answer is fine. student is what the student said: it
+    doesn't support facts ("i get 6 q drops right?"), but its course codes can be repeated.
     List numbering and a rounding of an earlier number (2.81 as 2.8) aren't new."""
     seen = set(NUMBER.findall(earlier)) | {_key(u) for u in URL.findall(earlier)}
     seen_words = {w.lower() for w in NUMBER_WORD.findall(earlier)}
     decimals = [float(n) for n in NUMBER.findall(earlier) if re.fullmatch(r"\d+\.\d+", n)]
     links = [_clean(u) for u in URL.findall(answer) if _key(u) not in seen]
     text = LIST_NUMBER.sub("", URL.sub(" ", answer))
+    courses = {m.groups() for m in COURSE.finditer(student.upper())}
+    text = COURSE.sub(lambda m: " " if m.groups() in courses else m.group(0), text)
     numbers = [n for n in NUMBER.findall(text) if n not in seen and not _rounds(n, decimals)]
     words = [w for w in NUMBER_WORD.findall(text)
              if w.lower() not in seen_words and NUMBER_WORDS[w.lower()] not in seen]
@@ -122,11 +128,11 @@ def _rounds(number: str, decimals: list[float]) -> bool:
     return any(abs(round(d, places) - float(number)) < 1e-9 for d in decimals)
 
 
-def unsupported(answer: str, earlier: str, looked_up: bool) -> list[str]:
+def unsupported(answer: str, earlier: str, looked_up: bool, student: str = "") -> list[str]:
     """The code-only stand-in for agent/graph.py's model check (when that call fails): the
     new numbers and links, and, after a lookup that found nothing ("The Aggies won."), an
     answer that doesn't decline."""
-    facts = new_facts(answer, earlier)
+    facts = new_facts(answer, earlier, student)
     if looked_up and not facts and not declines(answer):
         facts = ["an answer, though the lookup found nothing"]
     return facts

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from langgraph.types import Command
 
-from agent.graph import question_text
+from agent.graph import NO_REPLY, question_text
 from agent.tools import GROUP_OF
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -155,8 +155,8 @@ def answer_stream(question: str, graph=None, metadata: dict | None = None,
           call, so each round's text is its own piece. This is the model's draft: the
           checks can still change it, so the result's "answer" is what to show at the end.
           Before any tool has returned a passage, check may send the reply back (a made-up
-          fact), so that text is held until check accepts it, and a reply sent back is
-          never shown.
+          fact), so that text is held until check accepts it. A reply sent back, or
+          replaced by NO_REPLY, is never shown: the result has the answer.
       ("step", {"id", "name", "args"}): a tool call as the agent starts it.
       ("output", {"id", "error"}): that tool call finished; error as in tool_calls().
     then ("result", the dict answer() returns). The run is the same one answer() makes,
@@ -183,9 +183,9 @@ def answer_stream(question: str, graph=None, metadata: dict | None = None,
             messages = update.get("messages", []) if isinstance(update, dict) else []
             messages = messages if isinstance(messages, list) else [messages]
             # Held text goes out when its reply calls a tool (check won't see it) or check
-            # accepts it, and is dropped when check sends the reply back.
+            # accepts it, and is dropped when check sends the reply back or replaces it.
             if node == "check" or node == "agent" and any(getattr(m, "tool_calls", None) for m in messages):
-                if not (node == "check" and update.get("retry")):
+                if node != "check" or not update.get("retry") and update.get("answer") != NO_REPLY:
                     yield from held
                 held = []
             for message in messages:
